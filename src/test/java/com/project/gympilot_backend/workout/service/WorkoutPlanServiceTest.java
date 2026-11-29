@@ -251,7 +251,7 @@ class WorkoutPlanServiceTest {
         assertThat(result.days().getFirst().estimatedMinutes()).isBetween(27, 30);
         assertThat(result.days().getFirst().exercises()).allSatisfy(item -> {
             assertThat(item.targetRepetitions()).isEqualTo(6);
-            assertThat(item.restSeconds()).isEqualTo(60);
+            assertThat(item.restSeconds()).isEqualTo(30);
         });
     }
 
