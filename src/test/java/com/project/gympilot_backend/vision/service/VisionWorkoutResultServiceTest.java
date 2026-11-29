@@ -143,6 +143,30 @@ class VisionWorkoutResultServiceTest {
                         assertThat(error.getCode()).isEqualTo("VISION_FORM_FLAG_INVALID"));
     }
 
+    @Test
+    void savesVisionMetricsForAnIndividualExerciseSession() {
+        session.setWorkoutPlan(null);
+        ExerciseResult placeholder = ExerciseResult.builder()
+                .workoutSession(session)
+                .exercise(exercise)
+                .plannedSets(3)
+                .plannedRepetitions(10)
+                .completedSets(0)
+                .completedRepetitions(0)
+                .build();
+        when(sessionRepository.findById(session.getId())).thenReturn(Optional.of(session));
+        when(resultRepository.findByWorkoutSessionIdAndExerciseId(session.getId(), exercise.getId()))
+                .thenReturn(Optional.of(placeholder));
+        when(resultRepository.save(any(ExerciseResult.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        var response = service.save(user, request(List.of("INSUFFICIENT_DEPTH")));
+
+        assertThat(response.completedSets()).isEqualTo(1);
+        assertThat(response.completedRepetitions()).isEqualTo(10);
+        assertThat(response.formFlags()).containsExactly("INSUFFICIENT_DEPTH");
+    }
+
     private VisionWorkoutSummaryRequest request(List<String> flags) {
         return new VisionWorkoutSummaryRequest(
                 session.getId(), exercise.getId(), 1, 10,

@@ -9,6 +9,7 @@ import com.project.gympilot_backend.vision.model.ExerciseResult;
 import com.project.gympilot_backend.vision.repository.ExerciseResultRepository;
 import com.project.gympilot_backend.workout.dto.CompleteWorkoutSessionRequest;
 import com.project.gympilot_backend.workout.dto.CreateWorkoutSessionRequest;
+import com.project.gympilot_backend.workout.dto.CreateIndividualExerciseSessionRequest;
 import com.project.gympilot_backend.workout.dto.ExerciseCompletionRequest;
 import com.project.gympilot_backend.workout.dto.ExerciseResultResponse;
 import com.project.gympilot_backend.workout.dto.RescheduleWorkoutSessionRequest;
@@ -23,6 +24,7 @@ import com.project.gympilot_backend.workout.model.WorkoutPhase;
 import com.project.gympilot_backend.workout.repository.WorkoutPlanItemRepository;
 import com.project.gympilot_backend.workout.repository.WorkoutPlanRepository;
 import com.project.gympilot_backend.workout.repository.WorkoutSessionRepository;
+import com.project.gympilot_backend.workout.repository.ExerciseRepository;
 import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
@@ -43,6 +45,7 @@ import org.springframework.beans.factory.annotation.Value;
 public class WorkoutSessionService {
     private final WorkoutSessionRepository sessionRepository;
     private final WorkoutPlanRepository planRepository;
+    private final ExerciseRepository exerciseRepository;
     private final WorkoutPlanItemRepository itemRepository;
     private final ExerciseResultRepository resultRepository;
     private final UserProfileRepository profileRepository;
@@ -51,6 +54,7 @@ public class WorkoutSessionService {
     public WorkoutSessionService(
             WorkoutSessionRepository sessionRepository,
             WorkoutPlanRepository planRepository,
+            ExerciseRepository exerciseRepository,
             WorkoutPlanItemRepository itemRepository,
             ExerciseResultRepository resultRepository,
             UserProfileRepository profileRepository,
@@ -58,6 +62,7 @@ public class WorkoutSessionService {
     ) {
         this.sessionRepository = sessionRepository;
         this.planRepository = planRepository;
+        this.exerciseRepository = exerciseRepository;
         this.itemRepository = itemRepository;
         this.resultRepository = resultRepository;
         this.profileRepository = profileRepository;
@@ -77,6 +82,43 @@ public class WorkoutSessionService {
                         .scheduledDate(request.scheduledDate())
                         .status(SessionStatus.SCHEDULED)
                         .build()));
+        return response(session);
+    }
+
+    @Transactional
+    public WorkoutSessionResponse createIndividual(
+            User user, CreateIndividualExerciseSessionRequest request
+    ) {
+        var exercise = exerciseRepository.findById(request.exerciseId())
+                .filter(com.project.gympilot_backend.workout.model.Exercise::isActive)
+                .orElseThrow(() -> new ResourceNotFoundException("Exercise was not found"));
+        LocalDate today = LocalDate.now(applicationZone);
+
+        var resumable = sessionRepository
+                .findAllByUserIdAndWorkoutPlanIsNullAndScheduledDateAndStatusInOrderByCreatedAtDesc(
+                        user.getId(), today, List.of(SessionStatus.SCHEDULED, SessionStatus.IN_PROGRESS))
+                .stream()
+                .filter(candidate -> resultRepository
+                        .findByWorkoutSessionIdAndExerciseId(candidate.getId(), exercise.getId())
+                        .isPresent())
+                .findFirst();
+        if (resumable.isPresent()) return response(resumable.get());
+
+        WorkoutSession session = sessionRepository.save(WorkoutSession.builder()
+                .user(user)
+                .scheduledDate(today)
+                .status(SessionStatus.SCHEDULED)
+                .phaseRemainingSeconds(WorkoutTimingCalculator.WARM_UP_SECONDS)
+                .build());
+        resultRepository.save(ExerciseResult.builder()
+                .workoutSession(session)
+                .exercise(exercise)
+                .plannedSets(request.plannedSets())
+                .completedSets(0)
+                .plannedRepetitions(request.targetRepetitions())
+                .completedRepetitions(0)
+                .caloriesBurned(BigDecimal.ZERO)
+                .build());
         return response(session);
     }
 
@@ -102,20 +144,28 @@ public class WorkoutSessionService {
             throw invalidState("Only an in-progress workout can be paused");
         }
 
-        List<WorkoutPlanItem> planItems = requirePlanItems(
-                session.getWorkoutPlan().getId(), DayOfWeek.of(session.getWorkoutDay()));
-        if (request.currentExerciseIndex() >= planItems.size()) {
-            throw new BadRequestException(
-                    "WORKOUT_PROGRESS_INVALID", "The saved exercise position is outside this workout");
+        if (session.getWorkoutPlan() == null) {
+            if (request.currentExerciseIndex() != 0) {
+                throw new BadRequestException(
+                        "WORKOUT_PROGRESS_INVALID", "The saved exercise position is outside this session");
+            }
+            session.setCaloriesBurned(saveIndividualProgress(
+                    session, request.results(), false, weightKg(user)));
+        } else {
+            List<WorkoutPlanItem> planItems = requirePlanItems(
+                    session.getWorkoutPlan().getId(), DayOfWeek.of(session.getWorkoutDay()));
+            if (request.currentExerciseIndex() >= planItems.size()) {
+                throw new BadRequestException(
+                        "WORKOUT_PROGRESS_INVALID", "The saved exercise position is outside this workout");
+            }
+            WorkoutPlanItem currentItem = planItems.get(request.currentExerciseIndex());
+            if (request.currentSetNumber() > currentItem.getSets()) {
+                throw new BadRequestException(
+                        "WORKOUT_PROGRESS_INVALID", "The saved set position is outside this exercise");
+            }
+            session.setCaloriesBurned(saveProgress(
+                    session, planItems, request.results(), false, weightKg(user)));
         }
-        WorkoutPlanItem currentItem = planItems.get(request.currentExerciseIndex());
-        if (request.currentSetNumber() > currentItem.getSets()) {
-            throw new BadRequestException(
-                    "WORKOUT_PROGRESS_INVALID", "The saved set position is outside this exercise");
-        }
-
-        session.setCaloriesBurned(saveProgress(
-                session, planItems, request.results(), false, weightKg(user)));
         session.setElapsedSeconds(currentElapsedSeconds(session));
         session.setActiveSince(null);
         session.setCurrentExerciseIndex(request.currentExerciseIndex());
@@ -132,12 +182,17 @@ public class WorkoutSessionService {
         if (session.getStatus() != SessionStatus.IN_PROGRESS) {
             throw invalidState("Start this workout before marking it complete");
         }
-        List<WorkoutPlanItem> planItems = requirePlanItems(
-                session.getWorkoutPlan().getId(), DayOfWeek.of(session.getWorkoutDay()));
         int elapsedSeconds = currentElapsedSeconds(session);
-        enforceMinimumDuration(planItems, request.results(), elapsedSeconds);
-        session.setCaloriesBurned(saveProgress(
-                session, planItems, request.results(), true, weightKg(user)));
+        if (session.getWorkoutPlan() == null) {
+            session.setCaloriesBurned(saveIndividualProgress(
+                    session, request.results(), true, weightKg(user)));
+        } else {
+            List<WorkoutPlanItem> planItems = requirePlanItems(
+                    session.getWorkoutPlan().getId(), DayOfWeek.of(session.getWorkoutDay()));
+            enforceMinimumDuration(planItems, request.results(), elapsedSeconds);
+            session.setCaloriesBurned(saveProgress(
+                    session, planItems, request.results(), true, weightKg(user)));
+        }
         session.setElapsedSeconds(elapsedSeconds);
         session.setActiveSince(null);
         session.setStatus(SessionStatus.COMPLETED);
@@ -169,6 +224,9 @@ public class WorkoutSessionService {
             User user, UUID sessionId, RescheduleWorkoutSessionRequest request
     ) {
         WorkoutSession session = requireOwnedSession(user, sessionId);
+        if (session.getWorkoutPlan() == null) {
+            throw invalidState("An individual exercise cannot be rescheduled; start it again when ready");
+        }
         if (session.getStatus() == SessionStatus.COMPLETED || session.getStatus() == SessionStatus.SKIPPED) {
             throw invalidState("A completed or skipped workout cannot be rescheduled");
         }
@@ -223,15 +281,25 @@ public class WorkoutSessionService {
     }
 
     private WorkoutSessionResponse response(WorkoutSession session) {
+        List<ExerciseResultResponse> results = resultRepository.findAllByWorkoutSessionId(session.getId()).stream()
+                .map(ExerciseResultResponse::from)
+                .toList();
+        if (session.getWorkoutPlan() == null) {
+            String title = results.isEmpty() ? "Individual exercise" : results.getFirst().exerciseName();
+            return new WorkoutSessionResponse(
+                    session.getId(), null, null, title, session.getScheduledDate(),
+                    session.getStartedAt(), session.getCompletedAt(), session.getActiveSince(),
+                    session.getStatus(), session.getDifficultyRating(), session.getNotes(),
+                    session.getCurrentExerciseIndex(), session.getCurrentSetNumber(), session.getCurrentPhase(),
+                    session.getPhaseRemainingSeconds(), session.getElapsedSeconds(),
+                    session.getCaloriesBurned(), results);
+        }
         List<WorkoutPlanItem> items = itemRepository
                 .findAllByWorkoutPlanIdOrderByDayOfWeekAscItemOrderAsc(session.getWorkoutPlan().getId()).stream()
                 .filter(item -> item.getDayOfWeek() == session.getWorkoutDay())
                 .toList();
         String title = items.isEmpty() || items.getFirst().getExercise().getMuscleGroup() == null
                 ? "Workout" : items.getFirst().getExercise().getMuscleGroup() + " focus";
-        List<ExerciseResultResponse> results = resultRepository.findAllByWorkoutSessionId(session.getId()).stream()
-                .map(ExerciseResultResponse::from)
-                .toList();
         return new WorkoutSessionResponse(
                 session.getId(), session.getWorkoutPlan().getId(), DayOfWeek.of(session.getWorkoutDay()), title,
                 session.getScheduledDate(), session.getStartedAt(), session.getCompletedAt(), session.getActiveSince(),
@@ -239,6 +307,51 @@ public class WorkoutSessionService {
                 session.getCurrentExerciseIndex(), session.getCurrentSetNumber(), session.getCurrentPhase(),
                 session.getPhaseRemainingSeconds(), session.getElapsedSeconds(),
                 session.getCaloriesBurned(), results);
+    }
+
+    private BigDecimal saveIndividualProgress(
+            WorkoutSession session,
+            List<ExerciseCompletionRequest> requestedResults,
+            boolean requireComplete,
+            BigDecimal weightKg
+    ) {
+        List<ExerciseResult> existing = resultRepository.findAllByWorkoutSessionId(session.getId());
+        if (existing.size() != 1) {
+            throw new BadRequestException(
+                    "INDIVIDUAL_EXERCISE_INVALID", "This individual exercise session is incomplete");
+        }
+        ExerciseResult result = existing.getFirst();
+        ExerciseCompletionRequest supplied = requestedResults == null ? null : requestedResults.stream()
+                .filter(item -> item.exerciseId().equals(result.getExercise().getId()))
+                .findFirst()
+                .orElse(null);
+        if (supplied == null || requestedResults.size() != 1) {
+            throw new BadRequestException(
+                    "EXERCISE_NOT_IN_SESSION", "Submit the exercise assigned to this session");
+        }
+
+        int plannedSets = result.getPlannedSets() == null ? 1 : result.getPlannedSets();
+        int plannedRepetitions = result.getPlannedRepetitions() == null ? 1 : result.getPlannedRepetitions();
+        boolean outsideTarget = supplied.completedSets() > plannedSets
+                || supplied.completedRepetitions() > plannedRepetitions;
+        boolean incomplete = requireComplete && !supplied.skipped()
+                && (supplied.completedSets() < plannedSets
+                || supplied.completedRepetitions() < plannedRepetitions);
+        if (outsideTarget || incomplete) {
+            throw new BadRequestException(
+                    "WORKOUT_RESULTS_INCOMPLETE", "Finish every set before completing this exercise");
+        }
+
+        result.setCompletedSets(supplied.completedSets());
+        result.setCompletedRepetitions(supplied.completedRepetitions());
+        result.setSkipped(supplied.skipped());
+        int activeSeconds = supplied.completedSets()
+                * supplied.completedRepetitions()
+                * WorkoutTimingCalculator.REPETITION_SECONDS;
+        result.setCaloriesBurned(supplied.skipped() ? BigDecimal.ZERO
+                : CalorieCalculator.estimate(result.getExercise(), weightKg, activeSeconds));
+        resultRepository.save(result);
+        return result.getCaloriesBurned();
     }
 
     private BadRequestException invalidState(String message) {

@@ -4,6 +4,7 @@ import com.project.gympilot_backend.common.response.ApiResponse;
 import com.project.gympilot_backend.security.service.CurrentUserService;
 import com.project.gympilot_backend.workout.dto.CompleteWorkoutSessionRequest;
 import com.project.gympilot_backend.workout.dto.CreateWorkoutSessionRequest;
+import com.project.gympilot_backend.workout.dto.CreateIndividualExerciseSessionRequest;
 import com.project.gympilot_backend.workout.dto.RescheduleWorkoutSessionRequest;
 import com.project.gympilot_backend.workout.dto.SkipWorkoutSessionRequest;
 import com.project.gympilot_backend.workout.dto.WorkoutSessionResponse;
@@ -41,6 +42,17 @@ public class WorkoutSessionController {
     ) {
         return ApiResponse.success("Workout session ready",
                 sessionService.createOrGet(currentUserService.require(authentication), body), request.getRequestURI());
+    }
+
+    @PostMapping("/individual")
+    public ApiResponse<WorkoutSessionResponse> createIndividual(
+            Authentication authentication,
+            @Valid @RequestBody CreateIndividualExerciseSessionRequest body,
+            HttpServletRequest request
+    ) {
+        return ApiResponse.success("Individual exercise session ready",
+                sessionService.createIndividual(currentUserService.require(authentication), body),
+                request.getRequestURI());
     }
 
     @PostMapping("/{sessionId}/start")

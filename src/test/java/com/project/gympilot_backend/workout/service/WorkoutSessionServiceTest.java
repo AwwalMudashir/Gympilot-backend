@@ -10,6 +10,7 @@ import com.project.gympilot_backend.profile.repository.UserProfileRepository;
 import com.project.gympilot_backend.vision.model.ExerciseResult;
 import com.project.gympilot_backend.vision.repository.ExerciseResultRepository;
 import com.project.gympilot_backend.workout.dto.CompleteWorkoutSessionRequest;
+import com.project.gympilot_backend.workout.dto.CreateIndividualExerciseSessionRequest;
 import com.project.gympilot_backend.workout.dto.ExerciseCompletionRequest;
 import com.project.gympilot_backend.workout.dto.SkipWorkoutSessionRequest;
 import com.project.gympilot_backend.workout.dto.WorkoutProgressRequest;
@@ -24,6 +25,7 @@ import com.project.gympilot_backend.workout.model.WorkoutPhase;
 import com.project.gympilot_backend.workout.repository.WorkoutPlanItemRepository;
 import com.project.gympilot_backend.workout.repository.WorkoutPlanRepository;
 import com.project.gympilot_backend.workout.repository.WorkoutSessionRepository;
+import com.project.gympilot_backend.workout.repository.ExerciseRepository;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -42,6 +44,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 class WorkoutSessionServiceTest {
     @Mock WorkoutSessionRepository sessionRepository;
     @Mock WorkoutPlanRepository planRepository;
+    @Mock ExerciseRepository exerciseRepository;
     @Mock WorkoutPlanItemRepository itemRepository;
     @Mock ExerciseResultRepository resultRepository;
     @Mock UserProfileRepository profileRepository;
@@ -53,7 +56,7 @@ class WorkoutSessionServiceTest {
     @BeforeEach
     void setUp() {
         service = new WorkoutSessionService(
-                sessionRepository, planRepository, itemRepository, resultRepository,
+                sessionRepository, planRepository, exerciseRepository, itemRepository, resultRepository,
                 profileRepository, "Africa/Lagos");
         user = User.builder().email("member@example.com").firstName("Gym").lastName("Pilot").build();
         user.setId(UUID.randomUUID());
@@ -207,6 +210,63 @@ class WorkoutSessionServiceTest {
                         service.skip(user, session.getId(), new SkipWorkoutSessionRequest("Missed workout")))
                 .isInstanceOfSatisfying(BadRequestException.class, error ->
                         assertThat(error.getCode()).isEqualTo("WORKOUT_NOT_SCHEDULED_TODAY"));
+    }
+
+    @Test
+    void createsAndCompletesAnExerciseOutsideTheWeeklyPlan() {
+        Exercise exercise = planItem.getExercise();
+        WorkoutSession individualSession = WorkoutSession.builder()
+                .user(user)
+                .scheduledDate(LocalDate.now(ZoneId.of("Africa/Lagos")))
+                .status(SessionStatus.SCHEDULED)
+                .build();
+        individualSession.setId(UUID.randomUUID());
+        ExerciseResult placeholder = ExerciseResult.builder()
+                .workoutSession(individualSession)
+                .exercise(exercise)
+                .plannedSets(3)
+                .plannedRepetitions(10)
+                .completedSets(0)
+                .completedRepetitions(0)
+                .build();
+
+        when(exerciseRepository.findById(exercise.getId())).thenReturn(Optional.of(exercise));
+        exercise.setActive(true);
+        when(sessionRepository
+                .findAllByUserIdAndWorkoutPlanIsNullAndScheduledDateAndStatusInOrderByCreatedAtDesc(
+                        any(), any(), anyList()))
+                .thenReturn(List.of());
+        when(sessionRepository.save(any(WorkoutSession.class))).thenReturn(individualSession);
+        when(resultRepository.save(any(ExerciseResult.class))).thenReturn(placeholder);
+        when(resultRepository.findAllByWorkoutSessionId(individualSession.getId()))
+                .thenReturn(List.of(placeholder));
+
+        var prepared = service.createIndividual(user,
+                new CreateIndividualExerciseSessionRequest(exercise.getId(), 3, 10));
+
+        assertThat(prepared.workoutPlanId()).isNull();
+        assertThat(prepared.title()).isEqualTo("Squat");
+        assertThat(prepared.results()).singleElement().satisfies(result -> {
+            assertThat(result.plannedSets()).isEqualTo(3);
+            assertThat(result.plannedRepetitions()).isEqualTo(10);
+        });
+
+        individualSession.setStatus(SessionStatus.IN_PROGRESS);
+        individualSession.setStartedAt(Instant.now().minusSeconds(120));
+        individualSession.setActiveSince(Instant.now().minusSeconds(120));
+        when(sessionRepository.findById(individualSession.getId()))
+                .thenReturn(Optional.of(individualSession));
+        when(sessionRepository.save(individualSession)).thenReturn(individualSession);
+
+        var completed = service.complete(user, individualSession.getId(),
+                new CompleteWorkoutSessionRequest(
+                        DifficultyRating.MODERATE,
+                        null,
+                        List.of(new ExerciseCompletionRequest(exercise.getId(), 3, 10, false))));
+
+        assertThat(completed.status()).isEqualTo(SessionStatus.COMPLETED);
+        assertThat(completed.caloriesBurned()).isPositive();
+        assertThat(placeholder.getCaloriesBurned()).isPositive();
     }
 
     private CompleteWorkoutSessionRequest completionRequest() {

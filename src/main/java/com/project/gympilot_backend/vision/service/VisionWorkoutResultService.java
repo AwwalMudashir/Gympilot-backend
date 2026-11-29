@@ -10,6 +10,7 @@ import com.project.gympilot_backend.workout.dto.ExerciseResultResponse;
 import com.project.gympilot_backend.workout.model.SessionStatus;
 import com.project.gympilot_backend.workout.model.WorkoutPlanItem;
 import com.project.gympilot_backend.workout.model.WorkoutSession;
+import com.project.gympilot_backend.workout.model.Exercise;
 import com.project.gympilot_backend.workout.repository.WorkoutPlanItemRepository;
 import com.project.gympilot_backend.workout.repository.WorkoutSessionRepository;
 import java.time.LocalDate;
@@ -55,15 +56,15 @@ public class VisionWorkoutResultService {
         WorkoutSession session = requireOwnedSession(user, request.workoutSessionId());
         requireActiveToday(session);
 
-        WorkoutPlanItem item = requirePlannedExercise(session, request.exerciseId());
-        String exerciseCode = item.getExercise().getCode();
-        if (!item.isCameraSupported() || !SUPPORTED_FORM_FLAGS.containsKey(exerciseCode)) {
+        SessionExercise sessionExercise = requireSessionExercise(session, request.exerciseId());
+        String exerciseCode = sessionExercise.exercise().getCode();
+        if (!sessionExercise.cameraSupported() || !SUPPORTED_FORM_FLAGS.containsKey(exerciseCode)) {
             throw new BadRequestException(
                     "VISION_EXERCISE_UNSUPPORTED",
                     "Live vision tracking supports Bodyweight Squat and Dumbbell Bicep Curl only");
         }
-        if (request.completedSets() > item.getSets()
-                || request.completedRepetitions() > item.getTargetRepetitions()) {
+        if (request.completedSets() > sessionExercise.plannedSets()
+                || request.completedRepetitions() > sessionExercise.targetRepetitions()) {
             throw new BadRequestException(
                     "VISION_RESULT_EXCEEDS_PLAN",
                     "The vision result exceeds the sets or repetitions planned for this exercise");
@@ -71,14 +72,14 @@ public class VisionWorkoutResultService {
 
         List<String> formFlags = normalizeFormFlags(exerciseCode, request.formFlags());
         ExerciseResult result = resultRepository
-                .findByWorkoutSessionIdAndExerciseId(session.getId(), item.getExercise().getId())
+                .findByWorkoutSessionIdAndExerciseId(session.getId(), sessionExercise.exercise().getId())
                 .orElseGet(() -> ExerciseResult.builder()
                         .workoutSession(session)
-                        .exercise(item.getExercise())
+                        .exercise(sessionExercise.exercise())
                         .build());
 
-        result.setPlannedSets(item.getSets());
-        result.setPlannedRepetitions(item.getTargetRepetitions());
+        result.setPlannedSets(sessionExercise.plannedSets());
+        result.setPlannedRepetitions(sessionExercise.targetRepetitions());
         result.setCompletedSets(Math.max(valueOrZero(result.getCompletedSets()), request.completedSets()));
         result.setCompletedRepetitions(Math.max(
                 valueOrZero(result.getCompletedRepetitions()), request.completedRepetitions()));
@@ -111,18 +112,27 @@ public class VisionWorkoutResultService {
         }
     }
 
-    private WorkoutPlanItem requirePlannedExercise(WorkoutSession session, UUID exerciseId) {
-        if (session.getWorkoutPlan() == null) {
-            throw new ResourceNotFoundException("Workout plan was not found for this session");
+    private SessionExercise requireSessionExercise(WorkoutSession session, UUID exerciseId) {
+        if (session.getWorkoutPlan() != null) {
+            WorkoutPlanItem item = planItemRepository
+                    .findAllByWorkoutPlanIdOrderByDayOfWeekAscItemOrderAsc(session.getWorkoutPlan().getId())
+                    .stream()
+                    .filter(candidate -> candidate.getDayOfWeek() == session.getWorkoutDay())
+                    .filter(candidate -> candidate.getExercise().getId().equals(exerciseId))
+                    .findFirst()
+                    .orElseThrow(() -> new BadRequestException(
+                            "EXERCISE_NOT_IN_SESSION", "This exercise is not part of the active workout"));
+            return new SessionExercise(
+                    item.getExercise(), item.getSets(), item.getTargetRepetitions(), item.isCameraSupported());
         }
-        return planItemRepository
-                .findAllByWorkoutPlanIdOrderByDayOfWeekAscItemOrderAsc(session.getWorkoutPlan().getId())
-                .stream()
-                .filter(item -> item.getDayOfWeek() == session.getWorkoutDay())
-                .filter(item -> item.getExercise().getId().equals(exerciseId))
-                .findFirst()
+
+        ExerciseResult result = resultRepository
+                .findByWorkoutSessionIdAndExerciseId(session.getId(), exerciseId)
                 .orElseThrow(() -> new BadRequestException(
-                        "EXERCISE_NOT_IN_SESSION", "This exercise is not part of the active workout"));
+                        "EXERCISE_NOT_IN_SESSION", "This exercise is not part of the active session"));
+        return new SessionExercise(
+                result.getExercise(), valueOrOne(result.getPlannedSets()),
+                valueOrOne(result.getPlannedRepetitions()), result.getExercise().isCameraSupported());
     }
 
     private List<String> normalizeFormFlags(String exerciseCode, List<String> submittedFlags) {
@@ -144,5 +154,17 @@ public class VisionWorkoutResultService {
 
     private int valueOrZero(Integer value) {
         return value == null ? 0 : value;
+    }
+
+    private int valueOrOne(Integer value) {
+        return value == null ? 1 : value;
+    }
+
+    private record SessionExercise(
+            Exercise exercise,
+            int plannedSets,
+            int targetRepetitions,
+            boolean cameraSupported
+    ) {
     }
 }
