@@ -283,6 +283,59 @@ class WorkoutSessionServiceTest {
         assertThat(placeholder.getCaloriesBurned()).isPositive();
     }
 
+    @Test
+    void createsFreshIndividualSessionWhenPrescriptionChanges() {
+        Exercise exercise = planItem.getExercise();
+        exercise.setActive(true);
+        WorkoutSession previousSession = WorkoutSession.builder()
+                .user(user)
+                .scheduledDate(LocalDate.now(ZoneId.of("Africa/Lagos")))
+                .status(SessionStatus.IN_PROGRESS)
+                .build();
+        previousSession.setId(UUID.randomUUID());
+        ExerciseResult previousResult = ExerciseResult.builder()
+                .workoutSession(previousSession)
+                .exercise(exercise)
+                .plannedSets(3)
+                .plannedRepetitions(10)
+                .completedSets(0)
+                .completedRepetitions(0)
+                .build();
+        UUID freshSessionId = UUID.randomUUID();
+        List<ExerciseResult> freshResults = new ArrayList<>();
+
+        when(exerciseRepository.findById(exercise.getId())).thenReturn(Optional.of(exercise));
+        when(sessionRepository
+                .findAllByUserIdAndWorkoutPlanIsNullAndScheduledDateAndStatusInOrderByCreatedAtDesc(
+                        any(), any(), anyList()))
+                .thenReturn(List.of(previousSession));
+        when(resultRepository.findByWorkoutSessionIdAndExerciseId(
+                previousSession.getId(), exercise.getId()))
+                .thenReturn(Optional.of(previousResult));
+        when(sessionRepository.save(any(WorkoutSession.class))).thenAnswer(invocation -> {
+            WorkoutSession created = invocation.getArgument(0);
+            created.setId(freshSessionId);
+            return created;
+        });
+        when(resultRepository.save(any(ExerciseResult.class))).thenAnswer(invocation -> {
+            ExerciseResult created = invocation.getArgument(0);
+            freshResults.add(created);
+            return created;
+        });
+        when(resultRepository.findAllByWorkoutSessionId(freshSessionId))
+                .thenAnswer(ignored -> freshResults);
+
+        var prepared = service.createIndividual(user,
+                new CreateIndividualExerciseSessionRequest(exercise.getId(), 4, 12));
+
+        assertThat(prepared.id()).isEqualTo(freshSessionId);
+        assertThat(prepared.id()).isNotEqualTo(previousSession.getId());
+        assertThat(prepared.results()).singleElement().satisfies(result -> {
+            assertThat(result.plannedSets()).isEqualTo(4);
+            assertThat(result.plannedRepetitions()).isEqualTo(12);
+        });
+    }
+
     private CompleteWorkoutSessionRequest completionRequest() {
         return new CompleteWorkoutSessionRequest(
                 DifficultyRating.MODERATE,

@@ -101,6 +101,8 @@ public class WorkoutSessionService {
                 .stream()
                 .filter(candidate -> resultRepository
                         .findByWorkoutSessionIdAndExerciseId(candidate.getId(), exercise.getId())
+                        .filter(result -> request.plannedSets().equals(result.getPlannedSets())
+                                && request.targetRepetitions().equals(result.getPlannedRepetitions()))
                         .isPresent())
                 .findFirst();
         if (resumable.isPresent()) return response(resumable.get());
