@@ -142,6 +142,19 @@ class WorkoutSessionServiceTest {
     }
 
     @Test
+    void restartsAStaleActiveTimerWithoutCountingTimeSpentOutsideTheApp() {
+        session.setElapsedSeconds(5 * 60 * 60);
+        session.setActiveSince(Instant.now().minusSeconds(5 * 60 * 60));
+        when(sessionRepository.findById(session.getId())).thenReturn(Optional.of(session));
+        when(sessionRepository.save(any(WorkoutSession.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        var result = service.start(user, session.getId());
+
+        assertThat(result.elapsedSeconds()).isZero();
+        assertThat(result.activeSince()).isAfter(Instant.now().minusSeconds(5));
+    }
+
+    @Test
     void pausesAndStoresTheCurrentWorkoutPosition() {
         session.setActiveSince(Instant.now().minusSeconds(120));
         List<ExerciseResult> storedResults = new ArrayList<>();
@@ -162,10 +175,11 @@ class WorkoutSessionServiceTest {
                 2,
                 WorkoutPhase.REST,
                 30,
+                120,
                 List.of(new ExerciseCompletionRequest(planItem.getExercise().getId(), 1, 10, false))));
 
         assertThat(result.activeSince()).isNull();
-        assertThat(result.elapsedSeconds()).isGreaterThanOrEqualTo(120);
+        assertThat(result.elapsedSeconds()).isEqualTo(120);
         assertThat(result.currentExerciseIndex()).isZero();
         assertThat(result.currentSetNumber()).isEqualTo(2);
         assertThat(result.currentPhase()).isEqualTo(WorkoutPhase.REST);

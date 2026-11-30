@@ -43,6 +43,7 @@ import org.springframework.beans.factory.annotation.Value;
 
 @Service
 public class WorkoutSessionService {
+    private static final int MAX_REASONABLE_SESSION_SECONDS = 4 * 60 * 60;
     private final WorkoutSessionRepository sessionRepository;
     private final WorkoutPlanRepository planRepository;
     private final ExerciseRepository exerciseRepository;
@@ -132,7 +133,13 @@ public class WorkoutSessionService {
         }
         Instant now = Instant.now();
         if (session.getStartedAt() == null) session.setStartedAt(now);
-        if (session.getActiveSince() == null) session.setActiveSince(now);
+        // A previously killed mobile process cannot send its pause checkpoint.
+        // Restart the active window now instead of counting hours spent away.
+        if (session.getElapsedSeconds() != null
+                && session.getElapsedSeconds() > MAX_REASONABLE_SESSION_SECONDS) {
+            session.setElapsedSeconds(0);
+        }
+        session.setActiveSince(now);
         session.setStatus(SessionStatus.IN_PROGRESS);
         return response(sessionRepository.save(session));
     }
@@ -166,7 +173,7 @@ public class WorkoutSessionService {
             session.setCaloriesBurned(saveProgress(
                     session, planItems, request.results(), false, weightKg(user)));
         }
-        session.setElapsedSeconds(currentElapsedSeconds(session));
+        session.setElapsedSeconds(submittedElapsedSeconds(session, request.elapsedSeconds()));
         session.setActiveSince(null);
         session.setCurrentExerciseIndex(request.currentExerciseIndex());
         session.setCurrentSetNumber(request.currentSetNumber());
@@ -182,7 +189,7 @@ public class WorkoutSessionService {
         if (session.getStatus() != SessionStatus.IN_PROGRESS) {
             throw invalidState("Start this workout before marking it complete");
         }
-        int elapsedSeconds = currentElapsedSeconds(session);
+        int elapsedSeconds = submittedElapsedSeconds(session, request.elapsedSeconds());
         if (session.getWorkoutPlan() == null) {
             session.setCaloriesBurned(saveIndividualProgress(
                     session, request.results(), true, weightKg(user)));
@@ -212,7 +219,7 @@ public class WorkoutSessionService {
             throw invalidState("This workout has already been finalised");
         }
         session.setStatus(SessionStatus.SKIPPED);
-        session.setElapsedSeconds(currentElapsedSeconds(session));
+        session.setElapsedSeconds(submittedElapsedSeconds(session, request.elapsedSeconds()));
         session.setActiveSince(null);
         session.setCompletedAt(Instant.now());
         session.setNotes(trimToNull(request.notes()));
@@ -398,6 +405,12 @@ public class WorkoutSessionService {
             elapsed += Math.max(0, Duration.between(session.getActiveSince(), Instant.now()).getSeconds());
         }
         return (int) Math.min(Integer.MAX_VALUE, elapsed);
+    }
+
+    private int submittedElapsedSeconds(WorkoutSession session, Integer submittedSeconds) {
+        if (submittedSeconds == null) return currentElapsedSeconds(session);
+        int storedSeconds = session.getElapsedSeconds() == null ? 0 : session.getElapsedSeconds();
+        return Math.max(storedSeconds, submittedSeconds);
     }
 
     private BigDecimal saveProgress(
