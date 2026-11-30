@@ -27,7 +27,7 @@ class CalorieCalculatorTest {
     }
 
     @Test
-    void skippedExerciseEarnsNoCalories() {
+    void partiallyCompletedExerciseKeepsCaloriesWhenRemainderIsSkipped() {
         Exercise exercise = Exercise.builder()
                 .metValue(BigDecimal.valueOf(8))
                 .build();
@@ -38,7 +38,23 @@ class CalorieCalculatorTest {
                 .build();
 
         assertThat(CalorieCalculator.estimateCompleted(
-                item, BigDecimal.valueOf(70), 4, 12, true))
+                item, BigDecimal.valueOf(70), 1, 12, true))
+                .isEqualByComparingTo("5.88");
+    }
+
+    @Test
+    void fullySkippedExerciseEarnsNoCalories() {
+        Exercise exercise = Exercise.builder()
+                .metValue(BigDecimal.valueOf(8))
+                .build();
+        WorkoutPlanItem item = WorkoutPlanItem.builder()
+                .exercise(exercise)
+                .sets(4)
+                .targetRepetitions(12)
+                .build();
+
+        assertThat(CalorieCalculator.estimateCompleted(
+                item, BigDecimal.valueOf(70), 0, 0, true))
                 .isEqualByComparingTo(BigDecimal.ZERO);
     }
 }

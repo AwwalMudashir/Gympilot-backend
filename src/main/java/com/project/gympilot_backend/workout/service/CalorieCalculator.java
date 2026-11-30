@@ -28,7 +28,9 @@ public final class CalorieCalculator {
             int completedRepetitions,
             boolean skipped
     ) {
-        if (skipped || completedSets <= 0 || completedRepetitions <= 0) return BigDecimal.ZERO;
+        // If the remainder was skipped, retain credit for sets already done.
+        // A completely skipped exercise still reports zero completed work.
+        if (completedSets <= 0 || completedRepetitions <= 0) return BigDecimal.ZERO;
         int activeSeconds = completedSets
                 * completedRepetitions
                 * WorkoutTimingCalculator.REPETITION_SECONDS;
